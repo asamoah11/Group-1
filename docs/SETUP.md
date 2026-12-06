@@ -27,7 +27,8 @@ Work through the stages in order. Do not put real money in before stage 4 says t
 4. Back in MetaTrader: **Tools > Options > Expert Advisors**, tick
    **Allow algorithmic trading**.
 5. Compare the time shown in Market Watch with UTC time. The difference in hours is the
-   **Broker server time minus UTC** input (commonly 2 in winter, 3 in summer).
+   **Server time minus UTC** input (commonly 2 in winter, 3 in summer). It is only used
+   by the Strategy Tester; when running live the bot measures the difference itself.
 
 ## Stage 3: Test on HFM's own price history
 

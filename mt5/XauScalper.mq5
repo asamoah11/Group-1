@@ -43,7 +43,7 @@ input group "=== Safety ==="
 input double          InpMaxSpread        = 0.35;   // Max spread to open a trade, $ (ceiling)
 input int             InpSessionStartHour = 7;      // Session start hour, UTC
 input int             InpSessionEndHour   = 20;     // Session end hour, UTC
-input int             InpServerUtcOffset  = 2;      // Broker server time minus UTC, hours
+input int             InpServerUtcOffset  = 2;      // Server time minus UTC, hours (tester only)
 input double          InpDailyLossLimit   = 10.0;   // Daily loss limit, account currency (ceiling)
 input int             InpMaxTradesPerDay  = 300;    // Max entries per day (ceiling)
 input double          InpCooldownLossSec  = 10.0;   // Pause after a losing trade, seconds
@@ -110,6 +110,7 @@ ulong   g_lastStopTryMs  = 0;
 string  g_lastError      = "";
 long    g_lastErrorUnix  = 0;
 bool    g_isTester       = false;
+bool    g_paramsLoaded   = false;
 bool    g_hedging        = true;
 int     g_openCount      = 0;
 double  g_floating       = 0.0;
@@ -269,7 +270,15 @@ void LoadParams()
       if(FileIsExist(name))
         {
          int h = FileOpen(name, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
-         if(h != INVALID_HANDLE)
+         if(h == INVALID_HANDLE)
+           {
+            // The file exists but is busy. Falling back to the inputs here could
+            // switch a stopped bot back on, so keep the last settings that were read.
+            if(g_paramsLoaded)
+               return;
+            p.enabled = false;         // never read yet: stay flat until it can be
+           }
+         else
            {
             while(!FileIsEnding(h))
               {
@@ -297,13 +306,17 @@ void LoadParams()
      }
    ClampParams(p);
    g_p = p;
+   g_paramsLoaded = true;
   }
 
 void AppendLine(const string name, const string line)
   {
    int h = FileOpen(name, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
    if(h == INVALID_HANDLE)
+     {
+      SetError("cannot write " + name + " (is it open in another program?)");
       return;
+     }
    FileSeek(h, 0, SEEK_END);
    FileWriteString(h, line + "\r\n");
    FileClose(h);
@@ -406,7 +419,12 @@ double Burst(const long nowMsc, const double mid, int &ticksInWindow)
 
 bool InSession(const datetime serverTime)
   {
-   long utc = (long)serverTime - (long)InpServerUtcOffset * 3600;
+   // Live, the offset is measured, so it follows the broker's summer-time
+   // change. The tester has no real UTC clock, so it uses the input.
+   long offset = (long)InpServerUtcOffset * 3600;
+   if(!g_isTester)
+      offset = (long)MathRound((double)(TimeTradeServer() - TimeGMT()) / 1800.0) * 1800;
+   long utc = (long)serverTime - offset;
    int  h   = (int)((utc / 3600) % 24);
    if(h < 0)
       h += 24;
@@ -552,10 +570,13 @@ void RecalcDay()
   {
    datetime now      = TimeCurrent();
    datetime dayStart = (datetime)((long)now - ((long)now % 86400));
+   if(!HistorySelect(dayStart, now + 86400))
+     {
+      g_recalc = true;                 // keep the old totals and try again
+      return;
+     }
    g_dayRealized = 0.0;
    g_dayTrades   = 0;
-   if(!HistorySelect(dayStart, now + 86400))
-      return;
    int  total = HistoryDealsTotal();
    long ours[];
    int  nOurs = 0;
@@ -644,8 +665,8 @@ int OnInit()
    if(!g_isTester)
       FolderCreate(InpFolder);
    LoadParams();
-   RecalcDay();
    g_recalc = false;
+   RecalcDay();
 
    PrintFormat("XauScalper started on %s: contract %.0f oz, point %.3f, digits %d, stops level %d points, lot %.2f, hedging %s",
                _Symbol, SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), _Point, _Digits,
@@ -667,6 +688,7 @@ void OnDeinit(const int reason)
 
 void OnTimer()
   {
+   g_recalc = true;                    // rebuild today's totals at least every 5 seconds
    LoadParams();
    WriteStatus();
    ShowComment();
@@ -700,8 +722,8 @@ void OnTick()
      }
    if(g_recalc)
      {
-      RecalcDay();
       g_recalc = false;
+      RecalcDay();
      }
 
    //--- manage open positions
@@ -732,10 +754,10 @@ void OnTick()
          g_lastEntryPrice = openPrice;
         }
 
-      // The broker-side stop is the real stop loss. The in-code one only covers
-      // a position whose stop could not be placed.
+      // The broker-side stop normally gets there first; this one covers a
+      // position whose stop is missing or wider than the current setting.
       string reason = "";
-      if(sl == 0.0 && move <= -g_p.stop_loss)
+      if(move <= -g_p.stop_loss)
          reason = "sl";
       else if(move >= g_p.take_profit)
          reason = "tp";
@@ -744,7 +766,11 @@ void OnTick()
       if(reason != "")
         {
          if(ClosePosition(ticket, reason))
+           {
+            if(profit < 0.0)
+               g_lastLossMsc = nowMsc;   // OnTradeTransaction confirms it after this tick
             continue;
+           }
         }
       else if(sl == 0.0)
          AttachStop(ticket, dir, openPrice, tick);
@@ -758,6 +784,8 @@ void OnTick()
      }
    g_openCount = count;
    g_floating  = floating;
+   if(g_isTester)
+      ShowComment();                   // no timer in the tester; only draws in visual mode
 
    //--- account-level stops
    if(!g_halted && g_p.daily_loss_limit > 0.0 && g_dayRealized + floating <= -g_p.daily_loss_limit)
@@ -827,10 +855,10 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       return;
    if(trans.symbol != _Symbol)
       return;
+   g_recalc = true;
    ulong deal = trans.deal;
    if(deal == 0 || !HistoryDealSelect(deal))
       return;
-   g_recalc = true;
    long entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
    if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY)
       return;
