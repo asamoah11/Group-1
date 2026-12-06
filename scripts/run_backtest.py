@@ -69,8 +69,11 @@ def sweep_grid():
         (60.0, 600.0),              # max_hold_s
     )
     for mode, window, trigger, tp, sl, hold in grid:
+        # No daily loss limit or trade cap here: they would cut losing runs
+        # short and hide how a setting really performs per trade.
         yield Params(mode=mode, max_positions=1, window_s=window, trigger=trigger,
-                     take_profit=tp, stop_loss=sl, max_hold_s=hold, cooldown_after_loss_s=30.0)
+                     take_profit=tp, stop_loss=sl, max_hold_s=hold, cooldown_after_loss_s=30.0,
+                     daily_loss_limit=1e9, max_trades_per_day=10**9)
 
 
 def describe(p: Params) -> str:
